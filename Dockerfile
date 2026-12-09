@@ -215,7 +215,13 @@ RUN <<-EOT
 
 	# vault installation inspired by https://github.com/DataDog/datadog-agent-buildimages/blob/main/agent-deploy/Dockerfile
 	VAULT_VERSION=1.20.4
+	case "${VAULT_VERSION}:${VAULT_ARCH}" in
+		1.20.4:amd64) VAULT_SHA256=fc5fb5d01d192f1216b139fb5c6af17e3af742aaeffc289fd861920ec55f2c9c ;;
+		1.20.4:arm64) VAULT_SHA256=d1e9548efd89e772b6be9dc37914579cabd86362779b7239d2d769cfb601d835 ;;
+		*) echo "Unsupported Vault version or architecture: ${VAULT_VERSION}/${VAULT_ARCH}" >&2; exit 1 ;;
+	esac
 	curl -fsSL "https://releases.hashicorp.com/vault/${VAULT_VERSION}/vault_${VAULT_VERSION}_linux_${VAULT_ARCH}.zip" -o vault.zip
+	echo "${VAULT_SHA256}  vault.zip" | sha256sum -c -
 	unzip vault.zip
 	sudo mv vault /usr/local/bin/vault
 	chmod +x /usr/local/bin/vault
