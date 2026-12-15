@@ -44,17 +44,34 @@ And then check the built images:
 ./build --test
 ```
 
+Images are named `<image name>:<tag prefix><variant>`.
+The image name defaults to `ghcr.io/datadog/dd-trace-java-docker-build`, and the tag prefix defaults to the sanitized branch name followed by `-`, or nothing on `master`.
+Pass `--image-name <name>` or `--tag-prefix <prefix>` to change them, or set the `IMAGE_NAME` or `TAG_PREFIX` environment variables; the flags take precedence.
+dd-trace-java's GitLab pipeline uses both to publish its CI images to `registry.ddbuild.io`.
+It pushes each platform's images by digest, then creates the multi-arch tags from both digest sets:
+
+```bash
+# On an amd64 runner, then on an arm64 runner with PLATFORM=linux/arm64
+docker buildx create --driver docker-container --use --bootstrap # pushing by digest needs it
+./build --image-name registry.example.com/java-builder --tag-prefix abc123-
+./build --image-name registry.example.com/java-builder --tag-prefix abc123- --push
+# With both runners' DIGESTS_DIR files collected
+./build --image-name registry.example.com/java-builder --tag-prefix abc123- --merge
+```
+
+`./build --list-variants` prints every published variant, one per line, and `./build --help` lists every command and option.
+
 ## Testing
 
 Images are built per PR for ease in testing. These test images are prefixed with `N_merge-`, where N is the PR number. See the [GitHub Container Registry](https://github.com/DataDog/dd-trace-java-docker-build/pkgs/container/dd-trace-java-docker-build) for examples.
 
-To test these images in `dd-trace-java` CI:
+`dd-trace-java` CI builds its Gradle job images from this repository at the branch or commit set in `CI_BUILDER_SOURCE_REF` (`.gitlab/ci-builder-image.yml`).
+It reuses the images while that commit and its own `.gitlab/ci-builder-image.sh` stay the same.
+To test changes in `dd-trace-java` CI:
 
-1. Open a PR in [DataDog/dd-trace-java-docker-build](https://github.com/DataDog/dd-trace-java-docker-build) with the changes you want to test. Let's say these changes are made in PR #N.
-2. After the PR images are built in the [GitHub Container Registry](https://github.com/DataDog/dd-trace-java-docker-build/pkgs/container/dd-trace-java-docker-build), run the [Create test image mirror PR](https://github.com/DataDog/dd-trace-java-docker-build/actions/workflows/create-test-mirror-pr.yml) workflow with the corresponding PR number: `N`. This automatically opens a PR in [ddoghq/images](https://github.com/ddoghq/images) that adds mirror entries for the `N_merge-*` test images. Merge the PR that should be automatically approved by the `dd-prapprover` bot. After merging, the images may take 30 min or more to update.
-3. Open a PR in [DataDog/dd-trace-java](https://github.com/DataDog/dd-trace-java) that sets `BUILDER_IMAGE_VERSION_PREFIX: "N_merge-"` in `.gitlab-ci.yml`. Here, you can check your test images with `DataDog/dd-trace-java` CI.
-4. Every time you want to test changes made in PR #N, ensure the test image SHAs in `ddoghq/images` are updated by running the [Create test image mirror PR](https://github.com/DataDog/dd-trace-java-docker-build/actions/workflows/create-test-mirror-pr.yml) workflow with `N`. Confirm that these PRs are approved and merged by the `dd-prapprover` bot.
-5. When the test images look good and `DataDog/dd-trace-java` CI is green, merge your `DataDog/dd-trace-java-docker-build` PR #N.
-6. Close the test `DataDog/dd-trace-java` PR.
-7. Run the [Delete test image mirror PR](https://github.com/DataDog/dd-trace-java-docker-build/actions/workflows/delete-test-mirror-pr.yml) workflow with `N` to remove the `N_merge-*` images from `ddoghq/images`. Confirm that this PR is approved and merged by the `dd-prapprover` bot.
-8. Finally, run the [Tag new images version](https://github.com/DataDog/dd-trace-java-docker-build/actions/workflows/docker-tag.yml) workflow. **Note:** The workflow enforces a 48-hour cooldown on external upstream dependencies - it will fail if any upstream image (Amazon Corretto, Azul Zulu, IBM Semeru, GraalVM, etc.) was rebuilt less than 48 hours ago. If the workflow fails, check the logs to see which dependency is too new, and retry after the cooldown has elapsed. This check can also be skipped when manually triggering the workflow. On success, the [Update mirror digests for ci-* images](https://github.com/DataDog/dd-trace-java-docker-build/actions/workflows/update-mirror-digests.yml) workflow will automatically open a PR in `ddoghq/images`, updating the pinned `ci-*` digests. `dd-trace-java` CI should automatically pick up these updated images a few minutes after the PR is merged.
+1. Open a PR in [DataDog/dd-trace-java-docker-build](https://github.com/DataDog/dd-trace-java-docker-build) with the changes you want to test. Let's say these changes are made in PR #N on branch `my-branch`.
+2. Open a PR in [DataDog/dd-trace-java](https://github.com/DataDog/dd-trace-java) that sets `CI_BUILDER_SOURCE_REF: "my-branch"` in `.gitlab/ci-builder-image.yml`. Each pipeline builds and signs the images for the latest commit of `my-branch` in `registry.ddbuild.io`, unless they already exist.
+3. When the test images look good and `DataDog/dd-trace-java` CI is green, merge your `DataDog/dd-trace-java-docker-build` PR #N, and close the test `DataDog/dd-trace-java` PR.
+
+A few `dd-trace-java` jobs still use the `ci-*` images mirrored from the GitHub Container Registry.
+To update them, run the [Tag new images version](https://github.com/DataDog/dd-trace-java-docker-build/actions/workflows/docker-tag.yml) workflow. **Note:** The workflow enforces a 48-hour cooldown on external upstream dependencies - it will fail if any upstream image (Amazon Corretto, Azul Zulu, IBM Semeru, GraalVM, etc.) was rebuilt less than 48 hours ago. If the workflow fails, check the logs to see which dependency is too new, and retry after the cooldown has elapsed. This check can also be skipped when manually triggering the workflow. On success, the [Update mirror digests for ci-* images](https://github.com/DataDog/dd-trace-java-docker-build/actions/workflows/update-mirror-digests.yml) workflow will automatically open a PR in `ddoghq/images`, updating the pinned `ci-*` digests. `dd-trace-java` CI should automatically pick up these updated images a few minutes after the PR is merged.
