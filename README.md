@@ -48,7 +48,8 @@ Images are named `<image name>:<tag prefix><variant>`.
 The image name defaults to `ghcr.io/datadog/dd-trace-java-docker-build`, and the tag prefix defaults to the sanitized branch name followed by `-`, or nothing on `master`.
 To change them, pass `--image-name` and `--tag-prefix`.
 The `--tag-prefix` value must be non-empty; omit the option to use the branch default.
-`--tag` copies unprefixed variants to `ci-<variant>` and cannot be combined with `--tag-prefix`.
+`--tag` copies unprefixed tags to `ci-<variant>` for the existing mirror promotion workflow.
+It cannot be combined with `--tag-prefix`.
 `./build --help` lists every command and option.
 
 Run `./build --check-cooldown` before publishing images for CI use. It enforces

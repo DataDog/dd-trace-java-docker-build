@@ -13,7 +13,8 @@ Commands (default: build every image for PLATFORM into the local daemon):
   --describe         print the contents of the latest image as Markdown
   --push             push every image by digest and write DIGESTS_DIR
   --merge            create the multi-arch tags from DIGESTS_DIR
-  --tag              copy the multi-arch tags to ci-<variant> (no --tag-prefix)
+  --tag              copy unprefixed tags to ci-<variant> for the existing
+                     mirror promotion workflow (no --tag-prefix)
   --list-variants    print every published variant, one per line
   --check-cooldown   require external images to be at least 48 hours old
 
