@@ -10,6 +10,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
@@ -115,16 +116,25 @@ public class ImageCooldownTest {
     assertNotEquals(0, run().code());
   }
 
+  @Test
+  void acceptsNamingFlagsUsedByGitLab() throws Exception {
+    var result =
+        run("--image-name", "registry.ddbuild.io/ci/dd-trace-java", "--tag-prefix", "key-");
+    assertEquals(0, result.code(), result.output());
+  }
+
   private void config(long age) throws Exception {
     Files.writeString(work.resolve("config"), "{\"created\":\"" + NOW.minusSeconds(age) + "\"}");
   }
 
   private record Result(int code, String output) {}
 
-  private Result run() throws Exception {
+  private Result run(String... args) throws Exception {
     var output = work.resolve(UUID.randomUUID() + ".log");
+    var command = new ArrayList<>(List.of("bash", BUILD.toString(), "--check-cooldown"));
+    command.addAll(List.of(args));
     var builder =
-        new ProcessBuilder("bash", BUILD.toString(), "--check-cooldown")
+        new ProcessBuilder(command)
             .directory(work.toFile())
             .redirectErrorStream(true)
             .redirectOutput(output.toFile());
