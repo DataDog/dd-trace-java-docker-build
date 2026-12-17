@@ -49,6 +49,13 @@ The image name defaults to `ghcr.io/datadog/dd-trace-java-docker-build`, and the
 To change them, pass `--image-name` and `--tag-prefix`, or set `IMAGE_NAME` and `TAG_PREFIX`; the flags take precedence.
 `./build --help` lists every command and option.
 
+Run `./build --check-cooldown` before publishing images for CI use. It enforces
+the same 48-hour external-image cooldown as the tagging workflow, using Docker
+Buildx and `jq` to read image creation timestamps. The tagging workflow and
+`dd-trace-java` GitLab CI call this command from the selected source checkout.
+Local stages, `scratch`, and references containing variables are excluded,
+matching the existing tagging policy.
+
 ## Testing
 
 Images are built per PR for ease in testing. These test images are prefixed with `N_merge-`, where N is the PR number. See the [GitHub Container Registry](https://github.com/DataDog/dd-trace-java-docker-build/pkgs/container/dd-trace-java-docker-build) for examples.
