@@ -1,8 +1,96 @@
 #!/usr/bin/env bash
 set -eu
 
-readonly IMAGE_NAME="ghcr.io/datadog/dd-trace-java-docker-build"
+# Path of this script
+readonly BUILD_SCRIPT_PATH="${BASH_SOURCE[0]-}"
 
+function usage() {
+    cat <<'EOF'
+Usage: ./build [options] [command]
+
+Commands (default: build every image for PLATFORM into the local daemon):
+  --test             check the built images
+  --describe         print the contents of the latest image as Markdown
+  --push             push every image by digest and write DIGESTS_DIR
+  --merge            create the multi-arch tags from DIGESTS_DIR
+  --tag              copy unprefixed tags to ci-<variant> for the existing
+                     mirror promotion workflow (no --tag-prefix)
+  --list-variants    print every published variant, one per line
+  --check-cooldown   require external images to be at least 48 hours old
+
+Options:
+  --image-name <name>    image name (default: ghcr.io/datadog/dd-trace-java-docker-build)
+  --tag-prefix <prefix>  non-empty tag prefix (default: sanitized branch name
+                        followed by '-', or nothing on master)
+  -h, --help             print this help
+
+Environment:
+  PLATFORM     target platform (default: linux/amd64)
+  DIGESTS_DIR  digest metadata directory for --push and --merge (default: ./digests)
+EOF
+}
+
+function fail_usage() {
+    echo "$1" >&2
+    usage >&2
+    exit 1
+}
+
+# Called with the remaining arguments; the option must have a value after it.
+# A value starting with - is a missing value followed by another argument; image
+# names and tags cannot start with -.
+function require_value() {
+    if (( $# < 2 )) || [[ $2 == -* ]]; then
+        fail_usage "$1 requires a value"
+    fi
+}
+
+function set_command() {
+    [[ -z ${COMMAND} ]] || fail_usage "Only one command is allowed, got --${COMMAND} and --$1"
+    COMMAND="$1"
+}
+
+#
+# Parse cli flags
+#
+# This will setup internal vars from flags or to default values
+#
+COMMAND=""
+INNER_TEST_VARIANT=""
+IMAGE_NAME="ghcr.io/datadog/dd-trace-java-docker-build"
+unset TAG_PREFIX
+while (( $# > 0 )); do
+    case "$1" in
+        --image-name) require_value "$@"; IMAGE_NAME="$2"; shift 2 ;;
+        --tag-prefix) require_value "$@"; TAG_PREFIX="$2"; shift 2 ;;
+        --image-name=*) IMAGE_NAME="${1#*=}"; shift ;;
+        --tag-prefix=*) TAG_PREFIX="${1#*=}"; shift ;;
+        --test | --describe | --push | --merge | --tag | --list-variants | --check-cooldown | --inner-describe)
+            set_command "${1#--}"
+            shift
+            ;;
+        # Internal: run inside each image by --test.
+        --inner-test)
+            require_value "$@"
+            set_command inner-test
+            INNER_TEST_VARIANT="$2"
+            shift 2
+            ;;
+        -h | --help) usage; exit 0 ;;
+        *) fail_usage "Unknown argument: $1" ;;
+    esac
+done
+[[ -n ${IMAGE_NAME} ]] || fail_usage "--image-name must not be empty"
+if [[ -v TAG_PREFIX && -z ${TAG_PREFIX} ]]; then
+    fail_usage "--tag-prefix must not be empty"
+fi
+# Also covers the --option=value forms.
+[[ ${IMAGE_NAME} != -* && ${TAG_PREFIX-} != -* ]] || fail_usage "The image name and tag prefix cannot start with -"
+readonly COMMAND INNER_TEST_VARIANT IMAGE_NAME
+
+#
+# Supported image variants
+#
 readonly BASE_VARIANTS=(8 11 17 21 25 28 tip) # Java 28 TODO: move tip to 28 after GA
 
 readonly ALL_VARIANTS=(
@@ -19,8 +107,19 @@ readonly ALL_VARIANTS=(
     graalvm25
 )
 
+readonly PUBLISHED_VARIANTS=(base latest "${BASE_VARIANTS[@]}" "${ALL_VARIANTS[@]}")
+
 # Variants whose upstream JDK images are not published for arm64.
 readonly AMD64_ONLY_VARIANTS=(7 ibm8)
+
+# Some JVM distributions are AMD64 only
+function is_amd64_only() {
+    local e
+    for e in "${AMD64_ONLY_VARIANTS[@]}"; do
+        [[ "$1" == "$e" ]] && return 0
+    done
+    return 1
+}
 
 readonly LATEST_VERSION="27" # Java 28 TODO: update to 28 after GA
 readonly PLATFORM="${PLATFORM:-linux/amd64}"
@@ -42,11 +141,7 @@ case "${PLATFORM}" in
         readonly FULL_STAGE="full-arm64"
         VARIANTS=()
         for v in "${ALL_VARIANTS[@]}"; do
-            skip=false
-            for e in "${AMD64_ONLY_VARIANTS[@]}"; do
-                [[ "$v" == "$e" ]] && skip=true && break
-            done
-            $skip || VARIANTS+=("$v")
+            is_amd64_only "$v" || VARIANTS+=("$v")
         done
         ;;
     *)
@@ -56,21 +151,22 @@ case "${PLATFORM}" in
 esac
 
 function compute_metadata() {
-    # Get a TAG_PREFIX for every built image. Resulting images will be tagged as
-    # ${TAG_PREFIX}${variant}, where ${variant} is base, latest or a JVM name.
-    # ${TAG_PREFIX} is empty for the master branch, and it is a sanitized version
-    # of the git branch otherwise. Sanitization is a conversion to lowercase, and
-    # replacing all slashes with underscores, which is the same sanitization Docker
-    # Hub does for their own builds.
+    # Tags use ${TAG_PREFIX}${variant}, where the variant is base, latest or a JVM name.
+    # An empty prefix produces tags such as base and latest.
+    # When --tag-prefix is omitted, derive it from GITHUB_REF_NAME or the current Git branch.
+    # Use an empty prefix on master. For other refs, lowercase the name, replace
+    # slashes with underscores, and append '-'.
     GIT_BRANCH="${GITHUB_REF_NAME:-$(git branch --show-current)}"
-    # Fallback to local if there is no branch (e.g. dettached development)
+    # Use local if neither a GitHub ref nor a current branch is available.
     readonly GIT_BRANCH="${GIT_BRANCH:-local}"
-    if [[ ${GIT_BRANCH} = master ]]; then
-        TAG_PREFIX=""
-    else
-        TAG_PREFIX="${GIT_BRANCH}-"
-        TAG_PREFIX="${TAG_PREFIX,,}"
-        TAG_PREFIX="${TAG_PREFIX//\//_}"
+    if [[ ! -v TAG_PREFIX ]]; then
+        if [[ ${GIT_BRANCH} = master ]]; then
+            TAG_PREFIX=""
+        else
+            TAG_PREFIX="${GIT_BRANCH}-"
+            TAG_PREFIX="${TAG_PREFIX,,}"
+            TAG_PREFIX="${TAG_PREFIX//\//_}"
+        fi
     fi
 
     # Cache the same RFC 3339 timestamp for re-use in all images built in the same batch.
@@ -163,7 +259,12 @@ function list_layers() {
 }
 
 function do_test() {
-    local image_base image_variant
+    if [[ ! -r "${BUILD_SCRIPT_PATH}" ]]; then
+        echo "Cannot read the build script" >&2
+        exit 1
+    fi
+    local build_script image_base image_variant
+    build_script="$(<"${BUILD_SCRIPT_PATH}")"
     compute_metadata
     image_base="$(image_name base)"
     mapfile -t base_layers < <(list_layers "${image_base}")
@@ -186,15 +287,16 @@ function do_test() {
     for variant in base latest "${BASE_VARIANTS[@]}" "${VARIANTS[@]}"; do
         image_variant="$(image_name "${variant}")"
         echo "Running smoke tests for ${image_variant}..."
+        # On Docker-in-Docker runners where the checkout exists only in the job
+        # container, the daemon cannot bind-mount the build script.
+        # Pass the script as a Bash command argument.
         docker run \
             --platform "$PLATFORM" \
             --env "PLATFORM=$PLATFORM" \
             --user "$(id -u):$(id -g)" \
-            --workdir /work \
-            --volume "$(pwd):/work" \
             --rm \
             "${image_variant}" \
-            /work/build --inner-test "${variant}"
+            bash -c "${build_script}" build --inner-test "${variant}"
     done
 }
 
@@ -226,18 +328,24 @@ function do_inner_test() {
 }
 
 function do_describe() {
+    if [[ ! -r "${BUILD_SCRIPT_PATH}" ]]; then
+        echo "Cannot read the build script" >&2
+        exit 1
+    fi
+    local build_script image
+    build_script="$(<"${BUILD_SCRIPT_PATH}")"
     compute_metadata
-    local image
     image="$(image_name latest)"
+    # On Docker-in-Docker runners where the checkout exists only in the job
+    # container, the daemon cannot bind-mount the build script.
+    # Pass the script as a Bash command argument.
     docker run \
         --platform "$PLATFORM" \
         --env "PLATFORM=$PLATFORM" \
         --user "$(id -u):$(id -g)" \
-        --workdir /work \
-        --volume "$(pwd):/work" \
         --rm \
         "$image" \
-        /work/build --inner-describe
+        bash -c "${build_script}" build --inner-describe
 }
 
 function do_inner_describe() {
@@ -305,39 +413,111 @@ function do_push() {
 # one, for amd64-only variants like 7 and ibm8).
 function do_merge() {
     compute_metadata
-    local variant tag sources digest meta amd64_meta arm64_meta
+    local variant arch meta digest tag
+    local -a refs
+    local -A sources=()
 
-    for variant in base latest "${BASE_VARIANTS[@]}" "${ALL_VARIANTS[@]}"; do
-        variant="${variant,,}"
-        tag="$(image_name "${variant}")"
-        sources=()
-
-        amd64_meta="${DIGESTS_DIR}/amd64-${variant}.json"
-        arm64_meta="${DIGESTS_DIR}/arm64-${variant}.json"
-
-        for meta in "${amd64_meta}" "${arm64_meta}"; do
-            if [[ -f "${meta}" ]]; then
-                digest="$(jq -r '."containerimage.digest"' "${meta}")"
-                sources+=("${IMAGE_NAME}@${digest}")
+    # First pass
+    # Read and validate every image digest before creating any tag,
+    # This prevents a missing or malformed digest file to have erroneous publication.
+    # Each variant needs an amd64 digest and an arm64 digest (unless it is amd64-only).
+    for variant in "${PUBLISHED_VARIANTS[@]}"; do
+        for arch in amd64 arm64; do
+            if [[ ${arch} == arm64 ]] && is_amd64_only "${variant}"; then
+                continue
             fi
-        done
 
-        if [[ ${#sources[@]} -eq 0 ]]; then
-            echo "WARN: no digests for ${variant}, skipping" >&2
+            meta="${DIGESTS_DIR}/${arch}-${variant}.json"
+            [[ -f "${meta}" ]] || { echo "Missing ${meta}" >&2; exit 1; }
+
+            digest="$(jq -r '."containerimage.digest" // empty' "${meta}")"
+            [[ ${digest} =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid digest in ${meta}: ${digest}" >&2; exit 1; }
+
+            sources[${variant}]+=" ${IMAGE_NAME}@${digest}"
+        done
+    done
+
+    # Second pass
+    # Create/publish the tags from the validated images sources in the first pass.
+    #
+    # Note that in that pass if there's an error in-between, this can leave earlier
+    # created tags published, unfortunately there's no transaction mechanism there.
+    for variant in "${PUBLISHED_VARIANTS[@]}"; do
+        tag="$(image_name "${variant}")"
+        read -ra refs <<< "${sources[${variant}]}"
+        echo "Creating manifest ${tag} from ${#refs[@]} arch(es)"
+        docker buildx imagetools create --tag "${tag}" "${refs[@]}"
+    done
+}
+
+# Print every published variant, one per line, for any PLATFORM. Published tags
+# are ${IMAGE_NAME}:${TAG_PREFIX}<variant>.
+function do_list_variants() {
+    printf '%s\n' "${PUBLISHED_VARIANTS[@]}"
+}
+
+function do_check_cooldown() {
+    local cooldown_seconds=$((48 * 3600)) now_epoch
+    local image stage is_local image_config image_created image_epoch age_seconds remaining_hours
+    local failed=false
+    local -a local_stages refs
+    now_epoch=$(date +%s)
+
+    mapfile -t local_stages < <(grep -i ' AS ' Dockerfile | sed 's/.* [Aa][Ss] //' | awk '{print $1}' | sort -u)
+    mapfile -t refs < <({
+        sed -n 's/.*--from=\([^ ]*\).*/\1/p' Dockerfile
+        awk '/^FROM/ {
+            for (i = 2; i <= NF; i++) {
+                if ($i !~ /^--/) { print $i; break }
+            }
+        }' Dockerfile
+    })
+
+    for image in "${refs[@]}"; do
+        [[ ${image} == scratch || ${image} == *'${'* ]] && continue
+        is_local=false
+        for stage in "${local_stages[@]}"; do
+            [[ ${image} == "${stage}" ]] && { is_local=true; break; }
+        done
+        ${is_local} && continue
+
+        echo "Checking 48h cooldown: ${image}"
+        image_config=$(docker buildx imagetools inspect --format '{{json .Image}}' "${image}") || return 1
+        # Match crane config's linux/amd64 selection for multi-platform images.
+        image_created=$(jq -r '.created // .["linux/amd64"].created // empty' <<< "${image_config}") || return 1
+        if [[ -z ${image_created} ]]; then
+            echo "Could not determine creation time for ${image}" >&2
+            failed=true
             continue
         fi
-
-        echo "Creating manifest ${tag} from ${#sources[@]} arch(es)"
-        docker buildx imagetools create --tag "${tag}" "${sources[@]}"
+        image_epoch=$(date -d "${image_created}" +%s) || {
+            echo "Could not parse creation time '${image_created}' for ${image}" >&2
+            failed=true
+            continue
+        }
+        age_seconds=$((now_epoch - image_epoch))
+        if [[ ${age_seconds} -lt ${cooldown_seconds} ]]; then
+            remaining_hours=$(( (cooldown_seconds - age_seconds) / 3600 + 1 ))
+            echo "${image} was created ${image_created}; cooldown requires 48h. Try again in ~${remaining_hours}h." >&2
+            failed=true
+        else
+            echo "OK: ${image} is at least 48h old (created ${image_created})"
+        fi
     done
+
+    if ${failed}; then
+        echo "One or more external images have not met the 48h cooldown." >&2
+        return 1
+    fi
 }
 
 # Re-tag the current canonical multi-arch manifests with a ci- prefix by
 # copying the manifest list (preserves both architectures).
 function do_tag() {
     local variant src dst
-    for variant in base latest "${BASE_VARIANTS[@]}" "${ALL_VARIANTS[@]}"; do
-        variant="${variant,,}"
+    [[ ! -v TAG_PREFIX ]] ||
+        fail_usage "--tag copies <variant> to ci-<variant> and cannot be combined with --tag-prefix"
+    for variant in "${PUBLISHED_VARIANTS[@]}"; do
         src="${IMAGE_NAME}:${variant}"
         dst="${IMAGE_NAME}:ci-${variant}"
         echo "Copying ${src} -> ${dst}"
@@ -345,21 +525,18 @@ function do_tag() {
     done
 }
 
-if [[ -z ${1:-} ]]; then
-    do_build
-elif [[ ${1} = "--test" ]]; then
-    do_test
-elif [[ ${1} = "--inner-test" ]]; then
-    shift
-    do_inner_test "$@"
-elif [[ ${1} = "--describe" ]]; then
-    do_describe
-elif [[ ${1} = "--inner-describe" ]]; then
-    do_inner_describe
-elif [[ ${1} = "--push" ]]; then
-    do_push
-elif [[ ${1} = "--merge" ]]; then
-    do_merge
-elif [[ ${1} = "--tag" ]]; then
-    do_tag
-fi
+#
+# Executes the actual command
+#
+case "${COMMAND}" in
+    "") do_build ;;
+    test) do_test ;;
+    inner-test) do_inner_test "${INNER_TEST_VARIANT}" ;;
+    describe) do_describe ;;
+    inner-describe) do_inner_describe ;;
+    push) do_push ;;
+    merge) do_merge ;;
+    tag) do_tag ;;
+    list-variants) do_list_variants ;;
+    check-cooldown) do_check_cooldown ;;
+esac
