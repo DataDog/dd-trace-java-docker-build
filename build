@@ -204,6 +204,11 @@ function do_inner_test() {
     variant_upper="${variant^^}"
     java_latest_home="JAVA_${LATEST_VERSION}_HOME"
     set -x
+
+    if [[ $variant == graalvm* ]]; then
+        gcc --version
+    fi
+
     "$JAVA_HOME/bin/java" -version
     "$JAVA_8_HOME/bin/java" -version
     "$JAVA_11_HOME/bin/java" -version
